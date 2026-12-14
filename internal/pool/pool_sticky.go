@@ -4,15 +4,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 )
 
 const (
-	stateDefault = 0
-	stateInited  = 1
-	stateClosed  = 2
+	stateDefault   = 0
+	stateInited    = 1
+	stateClosed    = 2
+	stateResetting = 3
 )
+
+type badConnState struct {
+	bad bool
+	err BadConnError
+}
 
 type BadConnError struct {
 	wrapped error
@@ -126,6 +133,11 @@ func (p *StickyConnPool) Get(ctx context.Context) (*Conn, error) {
 				}
 				return cn, nil
 			}
+		case stateResetting:
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			runtime.Gosched()
 		case stateClosed:
 			return nil, ErrClosed
 		default:
@@ -163,7 +175,7 @@ func (p *StickyConnPool) Put(ctx context.Context, cn *Conn) {
 	// connection is removed from the parent pool when the sticky pool
 	// unwinds (the parent's Put honors the same mark).
 	if reason := cn.CloseOnPutReason(); reason != "" {
-		p._badConnError.Store(BadConnError{wrapped: errors.New(reason)})
+		p._badConnError.Store(badConnState{bad: true, err: BadConnError{wrapped: errors.New(reason)}})
 	}
 	p.chMu.RLock()
 	if p.state.Load() == stateClosed {
@@ -205,7 +217,7 @@ func (p *StickyConnPool) returnBadConn(ctx context.Context, cn *Conn, reason err
 }
 
 func (p *StickyConnPool) Remove(ctx context.Context, cn *Conn, reason error) {
-	p._badConnError.Store(BadConnError{wrapped: reason})
+	p._badConnError.Store(badConnState{bad: true, err: BadConnError{wrapped: reason}})
 	p.returnBadConn(ctx, cn, ErrClosed)
 }
 
@@ -250,15 +262,25 @@ func (p *StickyConnPool) Reset(ctx context.Context) error {
 		if !ok {
 			return ErrClosed
 		}
+		if !p.state.CompareAndSwap(stateInited, stateResetting) {
+			p.removeConn(ctx, cn, ErrClosed)
+			state := p.state.Load()
+			if state == stateClosed {
+				return ErrClosed
+			}
+			return fmt.Errorf("redis: invalid StickyConnPool state: %d", state)
+		}
 		p.removeConn(ctx, cn, ErrClosed)
-		p._badConnError.Store(BadConnError{wrapped: nil})
+		p._badConnError.Store(badConnState{})
+		if !p.state.CompareAndSwap(stateResetting, stateDefault) {
+			state := p.state.Load()
+			if state == stateClosed {
+				return ErrClosed
+			}
+			return fmt.Errorf("redis: invalid StickyConnPool state: %d", state)
+		}
 	default:
 		return errors.New("redis: StickyConnPool does not have a Conn")
-	}
-
-	if !p.state.CompareAndSwap(stateInited, stateDefault) {
-		state := p.state.Load()
-		return fmt.Errorf("redis: invalid StickyConnPool state: %d", state)
 	}
 
 	return nil
@@ -266,8 +288,8 @@ func (p *StickyConnPool) Reset(ctx context.Context) error {
 
 func (p *StickyConnPool) badConnError() error {
 	if v := p._badConnError.Load(); v != nil {
-		if err := v.(BadConnError); err.wrapped != nil {
-			return err
+		if st := v.(badConnState); st.bad {
+			return st.err
 		}
 	}
 	return nil
@@ -285,7 +307,7 @@ func (p *StickyConnPool) Len() int {
 		return 0
 	case stateInited:
 		return 1
-	case stateClosed:
+	case stateResetting, stateClosed:
 		return 0
 	default:
 		panic("not reached")
